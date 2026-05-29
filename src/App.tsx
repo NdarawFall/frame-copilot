@@ -7,6 +7,17 @@ import StoryboardTimeline from "./components/StoryboardTimeline";
 import MusicTimeline from "./components/MusicTimeline";
 import SEOModule from "./components/SEOModule";
 import { motion, AnimatePresence } from "motion/react";
+import {
+  isSupabaseConfigured,
+  getSupabaseUrl,
+  testSupabaseConnection,
+  uploadChannelsToSupabase,
+  uploadProjectsToSupabase,
+  loadChannelsFromSupabase,
+  loadProjectsFromSupabase,
+  deleteChannelFromSupabase,
+  deleteProjectFromSupabase
+} from "./lib/supabase";
 
 // Lucide Icons Import
 import { 
@@ -39,7 +50,11 @@ import {
   UserCheck,
   CheckCircle,
   Sliders,
-  Sparkle
+  Sparkle,
+  Database,
+  Cloud,
+  CloudOff,
+  RefreshCw
 } from "lucide-react";
 
 export default function App() {
@@ -69,6 +84,13 @@ export default function App() {
   const [simTransitions, setSimTransitions] = useState<number>(2.5); 
   const [simAcoustic, setSimAcoustic] = useState<"low" | "standard" | "premium">("standard");
   const [simType, setSimType] = useState<"shorts" | "long">("shorts");
+
+  // Supabase Integration States
+  const [supabaseConnected, setSupabaseConnected] = useState<boolean | null>(null);
+  const [supabaseSyncing, setSupabaseSyncing] = useState<boolean>(false);
+  const [supabaseMessage, setSupabaseMessage] = useState<string | null>(null);
+  const [showSupabasePanel, setShowSupabasePanel] = useState<boolean>(false);
+  const [supabaseTablesExist, setSupabaseTablesExist] = useState<boolean>(true);
 
   // AI brainstorm states
   const [brainstorming, setBrainstorming] = useState(false);
@@ -113,6 +135,116 @@ export default function App() {
     }
   }, [activeChannelId]);
 
+  // Supabase Initial Sync Hook
+  React.useEffect(() => {
+    const initSupabaseSync = async () => {
+      if (!isSupabaseConfigured()) {
+        setSupabaseConnected(false);
+        return;
+      }
+      
+      setSupabaseSyncing(true);
+      try {
+        const testRes = await testSupabaseConnection();
+        if (testRes.success) {
+          setSupabaseConnected(true);
+          setSupabaseMessage("Connexion active avec Supabase !");
+          
+          try {
+            const dbChannels = await loadChannelsFromSupabase();
+            const dbProjects = await loadProjectsFromSupabase();
+            
+            if (dbChannels.length > 0) {
+              setChannels(dbChannels);
+              setSupabaseTablesExist(true);
+              const firstCh = dbChannels[0];
+              setActiveChannelId(firstCh.id);
+              
+              if (dbProjects.length > 0) {
+                setProjects(dbProjects);
+                const firstChProjects = dbProjects.filter(p => p.channelId === firstCh.id);
+                if (firstChProjects.length > 0) {
+                  setActiveProjectId(firstChProjects[0].id);
+                  setActiveStep(firstChProjects[0].status);
+                }
+              }
+              setSupabaseMessage("Données Supabase synchronisées et prêtes !");
+            } else {
+              setSupabaseTablesExist(true);
+              setSupabaseMessage("Base de données connectée mais vide. Lancez 'Propager' pour l'initialiser.");
+            }
+          } catch (loadErr: any) {
+            console.error("Supabase initial load error:", loadErr);
+            if (loadErr.message?.includes("relation") || loadErr.message?.includes("does not exist")) {
+              setSupabaseTablesExist(false);
+              setSupabaseMessage("Base de données connectée. Tables 'channels' ou 'projects' introuvables. Exécutez l'initialisation SQL.");
+            } else {
+              setSupabaseMessage(`Erreur de chargement des données: ${loadErr.message}`);
+            }
+          }
+        } else {
+          setSupabaseConnected(false);
+          setSupabaseMessage(testRes.message);
+        }
+      } catch (err: any) {
+        setSupabaseConnected(false);
+        setSupabaseMessage(`Erreur de connexion: ${err.message || err}`);
+      } finally {
+        setSupabaseSyncing(false);
+      }
+    };
+
+    initSupabaseSync();
+  }, []);
+
+  const pushLocalDataToSupabase = async () => {
+    setSupabaseSyncing(true);
+    setSupabaseMessage(null);
+    try {
+      await uploadChannelsToSupabase(channels);
+      await uploadProjectsToSupabase(projects);
+      setSupabaseTablesExist(true);
+      setSupabaseConnected(true);
+      setSupabaseMessage("Données locales sauvegardées avec succès sur Supabase (Cloud) !");
+    } catch (err: any) {
+      setSupabaseMessage(`Échec de la sauvegarde: ${err.message || err}`);
+    } finally {
+      setSupabaseSyncing(false);
+    }
+  };
+
+  const pullDataFromSupabase = async () => {
+    setSupabaseSyncing(true);
+    setSupabaseMessage(null);
+    try {
+      const dbChannels = await loadChannelsFromSupabase();
+      const dbProjects = await loadProjectsFromSupabase();
+      
+      if (dbChannels.length === 0) {
+        setSupabaseMessage("La base de données Supabase est vide.");
+        return;
+      }
+      
+      setChannels(dbChannels);
+      setProjects(dbProjects);
+      setSupabaseTablesExist(true);
+      setSupabaseConnected(true);
+      setSupabaseMessage("Données rapatriées avec succès depuis Supabase !");
+      
+      const firstCh = dbChannels[0];
+      setActiveChannelId(firstCh.id);
+      const firstChProj = dbProjects.filter(p => p.channelId === firstCh.id);
+      if (firstChProj.length > 0) {
+        setActiveProjectId(firstChProj[0].id);
+        setActiveStep(firstChProj[0].status);
+      }
+    } catch (err: any) {
+      setSupabaseMessage(`Échec du rapatriement: ${err.message || err}`);
+    } finally {
+      setSupabaseSyncing(false);
+    }
+  };
+
   // Handle Channel Additions/Updates
   const handleAddChannel = (newCh: Omit<Channel, "id">) => {
     const fresh: Channel = {
@@ -121,10 +253,16 @@ export default function App() {
     };
     setChannels([...channels, fresh]);
     setActiveChannelId(fresh.id);
+    if (supabaseConnected && supabaseTablesExist) {
+      uploadChannelsToSupabase([fresh]).catch(err => console.error("Auto-sync error:", err));
+    }
   };
 
   const handleUpdateChannel = (updated: Channel) => {
     setChannels(channels.map((c) => (c.id === updated.id ? updated : c)));
+    if (supabaseConnected && supabaseTablesExist) {
+      uploadChannelsToSupabase([updated]).catch(err => console.error("Auto-sync error:", err));
+    }
   };
 
   const handleDeleteChannel = (id: string) => {
@@ -132,6 +270,9 @@ export default function App() {
     setChannels(filtered);
     if (activeChannelId === id && filtered.length > 0) {
       setActiveChannelId(filtered[0].id);
+    }
+    if (supabaseConnected && supabaseTablesExist) {
+      deleteChannelFromSupabase(id).catch(err => console.error("Auto-sync error:", err));
     }
   };
 
@@ -167,16 +308,24 @@ export default function App() {
     // Clear sub States
     setBrainstormedIdeas([]);
     setImprovedScriptResult(null);
+
+    if (supabaseConnected && supabaseTablesExist) {
+      uploadProjectsToSupabase([fresh]).catch(err => console.error("Auto-sync error:", err));
+    }
   };
 
   const handleUpdateActiveProjectField = (field: keyof VideoProject, value: any) => {
     if (!activeProject) return;
+    const updated = { ...activeProject, [field]: value };
     setProjects(projects.map((p) => {
       if (p.id === activeProject.id) {
-        return { ...p, [field]: value };
+        return updated;
       }
       return p;
     }));
+    if (supabaseConnected && supabaseTablesExist) {
+      uploadProjectsToSupabase([updated]).catch(err => console.error("Auto-sync error:", err));
+    }
   };
 
   const handleDeleteProject = (id: string) => {
@@ -188,6 +337,9 @@ export default function App() {
         setActiveProjectId(remainingChannelProj[0].id);
       } else {
         setActiveProjectId("");
+      }
+      if (supabaseConnected && supabaseTablesExist) {
+        deleteProjectFromSupabase(id).catch(err => console.error("Auto-sync error:", err));
       }
     }
   };
@@ -443,6 +595,33 @@ export default function App() {
 
           {/* Right Area: Workspace Context Bar */}
           <div className="flex items-center gap-3">
+            {/* Supabase connection badge */}
+            <button
+              onClick={() => setShowSupabasePanel(true)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all border cursor-pointer ${
+                supabaseConnected === true
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-105"
+                  : supabaseConnected === false && isSupabaseConfigured()
+                  ? "bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-105"
+                  : "bg-neutral-50 text-neutral-500 border-neutral-200 hover:bg-neutral-105"
+              }`}
+            >
+              {supabaseSyncing ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
+              ) : supabaseConnected === true ? (
+                <Cloud className="w-3.5 h-3.5 text-emerald-600" />
+              ) : (
+                <CloudOff className="w-3.5 h-3.5 text-neutral-400" />
+              )}
+              <span className="hidden sm:inline">
+                {supabaseConnected === true 
+                  ? "Supabase Actif" 
+                  : supabaseConnected === false && isSupabaseConfigured()
+                  ? "Erreur Supabase" 
+                  : "Supabase Cloud"}
+              </span>
+            </button>
+
             <div className="text-right hidden sm:block">
               <span className="text-[9px] font-mono font-bold uppercase text-neutral-400 block tracking-wider">
                 Espace actif
@@ -2079,6 +2258,269 @@ export default function App() {
 
         </AnimatePresence>
       </main>
+
+      {/* Supabase Center Modal Overlay */}
+      <AnimatePresence>
+        {showSupabasePanel && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 bg-neutral-900/60 backdrop-blur-sm z-55 flex items-center justify-center p-4"
+          >
+            <motion.div
+              initial={{ scale: 0.95, y: 15 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={{ scale: 0.95, y: 15 }}
+              className="bg-white rounded-3xl border border-neutral-200 shadow-2xl max-w-2xl w-full max-h-[85vh] overflow-y-auto p-6 md:p-8 space-y-6"
+            >
+              <div className="flex items-start justify-between">
+                <div className="flex items-center gap-3">
+                  <div className="p-2.5 bg-emerald-50 text-emerald-600 rounded-2xl border border-emerald-100 animate-pulse">
+                    <Database className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-black text-neutral-900 tracking-tight">Sync & Config Supabase Cloud</h3>
+                    <p className="text-xs text-neutral-500 font-semibold mt-0.5">Associez votre base de données en direct</p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setShowSupabasePanel(false)}
+                  className="p-2 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 rounded-xl transition-colors cursor-pointer"
+                >
+                  <span className="text-xl font-bold font-mono">×</span>
+                </button>
+              </div>
+
+              {/* Status Section */}
+              <div className="bg-neutral-50 border border-neutral-200/80 p-5 rounded-2xl space-y-3">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <span className="text-[10px] font-mono font-bold uppercase text-neutral-400 tracking-wider">Statut de la Connexion</span>
+                  <div className="flex items-center gap-2">
+                    {supabaseConnected === true ? (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 animate-ping" />
+                        Connecté à votre Supabase
+                      </span>
+                    ) : isSupabaseConfigured() ? (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                        <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                        Déconnecté ou Tables Manquantes
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-neutral-200 text-neutral-700">
+                        Non Configuré (Mode Local)
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="text-xs font-semibold text-neutral-700 space-y-1">
+                  <p className="font-mono text-[11px] text-neutral-500 truncate">
+                    <strong>URL de l'audience :</strong> {getSupabaseUrl() || "https://xnkiqmtnwbuqzqvevliu.supabase.co"}
+                  </p>
+                  {supabaseMessage && (
+                    <div className={`p-3 rounded-lg border text-xs font-bold mt-2 ${
+                      supabaseConnected === true 
+                        ? "bg-emerald-50 text-emerald-800 border-emerald-100" 
+                        : "bg-amber-50 text-amber-800 border-amber-100"
+                    }`}>
+                      {supabaseMessage}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Config Secrets Instruction */}
+              {!isSupabaseConfigured() && (
+                <div className="bg-indigo-50/50 border border-indigo-100 p-5 rounded-2xl space-y-3">
+                  <h4 className="text-xs font-bold text-indigo-950 uppercase tracking-wider font-mono flex items-center gap-2">
+                    <Settings className="w-4 h-4 text-indigo-600" />
+                    Comment configurer votre compte Supabase ?
+                  </h4>
+                  <p className="text-xs text-neutral-600 leading-relaxed font-semibold">
+                    Pour lier l'application à votre projet (comme <strong>{getSupabaseUrl() || "https://xnkiqmtnwbuqzqvevliu.supabase.co"}</strong>) :
+                  </p>
+                  <ol className="text-xs text-neutral-700 space-y-2 list-decimal list-inside font-semibold leading-relaxed pl-1">
+                    <li>Ouvrez le menu <strong>Settings</strong> ou <strong>Secrets</strong> de l'environnement de développement.</li>
+                    <li>Ajoutez une clé <code>VITE_SUPABASE_URL</code> avec la valeur <code>https://xnkiqmtnwbuqzqvevliu.supabase.co</code>.</li>
+                    <li>Ajoutez une clé <code>VITE_SUPABASE_ANON_KEY</code> avec votre clé publique d'API (anon).</li>
+                    <li>Redémarrez et rechargez l'application pour activer la synchronisation nuageuse instantanée !</li>
+                  </ol>
+                </div>
+              )}
+
+              {/* Action Operations */}
+              <div className="space-y-3">
+                <h4 className="text-[10px] font-mono font-bold uppercase text-neutral-400 tracking-wider">Opérations de Synchronisation</h4>
+                
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button
+                    disabled={!isSupabaseConfigured() || supabaseSyncing}
+                    onClick={pushLocalDataToSupabase}
+                    className="flex flex-col items-center justify-center p-4 bg-white border border-neutral-200 hover:border-indigo-200 hover:bg-indigo-50/30 rounded-2xl text-center group cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <Save className="w-5 h-5 text-indigo-600 mb-1.5 group-hover:scale-110 transition-transform" />
+                    <span className="text-xs font-black text-neutral-800">Propager vers le Cloud</span>
+                    <span className="text-[10px] text-neutral-500 font-semibold mt-1">Ecrase Supabase avec vos données locales actuelles</span>
+                  </button>
+
+                  <button
+                    disabled={!isSupabaseConfigured() || supabaseSyncing}
+                    onClick={pullDataFromSupabase}
+                    className="flex flex-col items-center justify-center p-4 bg-white border border-neutral-200 hover:border-indigo-200 hover:bg-indigo-50/30 rounded-2xl text-center group cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <RefreshCw className={`w-5 h-5 text-indigo-600 mb-1.5 group-hover:scale-110 transition-transform ${supabaseSyncing ? "animate-spin" : ""}`} />
+                    <span className="text-xs font-black text-neutral-800">Rapatrier depuis le Cloud</span>
+                    <span className="text-[10px] text-neutral-500 font-semibold mt-1">Remplace l'application avec les données de Supabase</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* SQL Database Schema Creator Script (Copy/Paste Section) */}
+              <div className="space-y-3">
+                <div className="flex justify-between items-center">
+                  <h4 className="text-[10px] font-mono font-bold uppercase text-neutral-400 tracking-wider">Installation de vos tables Supabase (SQL)</h4>
+                  <button
+                    onClick={() => {
+                      const sqlCode = `CREATE TABLE IF NOT EXISTS channels (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  niche TEXT,
+  "contentType" TEXT,
+  platform TEXT,
+  "visualPromptGuide" TEXT,
+  "soundAmbiance" TEXT,
+  competitors TEXT,
+  "defaultMode" TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  "channelId" TEXT REFERENCES channels(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  status TEXT,
+  mode TEXT,
+  "durationSeconds" INTEGER,
+  "ideaPitch" TEXT,
+  "ideaHook" TEXT,
+  "ideaValidated" BOOLEAN,
+  "inspirationUrls" TEXT,
+  "styleAnalysis" TEXT,
+  "rawScript" TEXT,
+  "optimizedScript" JSONB,
+  "voiceoverDirection" TEXT,
+  scenes JSONB,
+  "musicBPM" INTEGER,
+  "musicStyle" TEXT,
+  "musicTracks" TEXT,
+  "montageCheckedList" JSONB,
+  "montageNotes" TEXT,
+  "seoTitleOptions" JSONB,
+  "seoDescription" TEXT,
+  "seoTags" JSONB,
+  "seoThumbnailConcept" TEXT,
+  "seoConformityAlerts" JSONB,
+  "scheduledDate" TEXT,
+  "publishStatus" TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+ALTER TABLE channels ENABLE ROW LEVEL SECURITY;
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Allow public select on channels" ON channels FOR SELECT USING (true);
+CREATE POLICY "Allow public insert on channels" ON channels FOR INSERT WITH CHECK (true);
+CREATE POLICY "Allow public update on channels" ON channels FOR UPDATE USING (true);
+CREATE POLICY "Allow public delete on channels" ON channels FOR DELETE USING (true);
+
+CREATE POLICY "Allow public select on projects" ON projects FOR SELECT USING (true);
+CREATE POLICY "Allow public insert on projects" ON projects FOR INSERT WITH CHECK (true);
+CREATE POLICY "Allow public update on projects" ON projects FOR UPDATE USING (true);
+CREATE POLICY "Allow public delete on projects" ON projects FOR DELETE USING (true);`;
+                      navigator.clipboard.writeText(sqlCode);
+                      alert("Script SQL copié avec succès !");
+                    }}
+                    className="text-[10px] font-bold text-indigo-650 hover:text-indigo-800 flex items-center gap-1 cursor-pointer bg-indigo-50 px-2 py-0.5 rounded-lg border border-indigo-100"
+                  >
+                    <Copy className="w-3 h-3" />
+                    Copier le SQL
+                  </button>
+                </div>
+
+                <p className="text-[11px] text-neutral-500 font-semibold leading-relaxed">
+                  Copiez le script ci-dessous et exécutez-le dans l'onglet **SQL Editor** de votre console Supabase pour créer instantanément les tables `channels` et `projects` requises :
+                </p>
+
+                <div className="relative">
+                  <pre className="bg-zinc-950 text-zinc-350 font-mono text-[9px] p-4 rounded-xl overflow-x-auto max-h-[170px] border border-zinc-800 text-left">
+{`-- 1. Table des chaînes (Workspace Bento)
+CREATE TABLE IF NOT EXISTS channels (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  niche TEXT,
+  "contentType" TEXT,
+  platform TEXT,
+  "visualPromptGuide" TEXT,
+  "soundAmbiance" TEXT,
+  competitors TEXT,
+  "defaultMode" TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 2. Table des projets vidéo
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  "channelId" TEXT REFERENCES channels(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  status TEXT,
+  mode TEXT,
+  "durationSeconds" INTEGER,
+  "ideaPitch" TEXT,
+  "ideaHook" TEXT,
+  "ideaValidated" BOOLEAN,
+  "inspirationUrls" TEXT,
+  "styleAnalysis" TEXT,
+  "rawScript" TEXT,
+  "optimizedScript" JSONB,
+  "voiceoverDirection" TEXT,
+  scenes JSONB,
+  "musicBPM" INTEGER,
+  "musicStyle" TEXT,
+  "musicTracks" TEXT,
+  "montageCheckedList" JSONB,
+  "montageNotes" TEXT,
+  "seoTitleOptions" JSONB,
+  "seoDescription" TEXT,
+  "seoTags" JSONB,
+  "seoThumbnailConcept" TEXT,
+  "seoConformityAlerts" JSONB,
+  "scheduledDate" TEXT,
+  "publishStatus" TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- RLS & Droits publics (Prêt pour prototypage direct)
+ALTER TABLE channels ENABLE ROW LEVEL SECURITY;
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Allow public select on channels" ON channels FOR SELECT USING (true);
+CREATE POLICY "Allow public insert on channels" ON channels FOR INSERT WITH CHECK (true);
+CREATE POLICY "Allow public update on channels" ON channels FOR UPDATE USING (true);
+CREATE POLICY "Allow public delete on channels" ON channels FOR DELETE USING (true);
+
+CREATE POLICY "Allow public select on projects" ON projects FOR SELECT USING (true);
+CREATE POLICY "Allow public insert on projects" ON projects FOR INSERT WITH CHECK (true);
+CREATE POLICY "Allow public update on projects" ON projects FOR UPDATE USING (true);
+CREATE POLICY "Allow public delete on projects" ON projects FOR DELETE USING (true);`}
+                  </pre>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

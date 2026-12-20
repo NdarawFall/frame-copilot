@@ -5,6 +5,7 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    base: '/frame-copilot/',
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {

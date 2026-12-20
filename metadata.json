@@ -1,6 +1,0 @@
-{
-  "name": "Frame Copilot",
-  "description": "Plateforme de production vidéo V1 pour créateurs faceless, guidant de l'idée au storyboard, timeline musicale et SEO.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
